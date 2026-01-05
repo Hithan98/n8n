@@ -45,6 +45,9 @@ export class User extends WithTimestamps implements IUser, AuthPrincipal {
 	@Column({ length: 32, nullable: true })
 	lastName: string;
 
+	@Column({ type: 'varchar', nullable: true })
+	tenentID?: string;
+
 	@Column({ type: String, nullable: true })
 	password: string | null;
 

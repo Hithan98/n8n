@@ -7,7 +7,7 @@ import { GLOBAL_OWNER_ROLE, InvalidAuthTokenRepository, UserRepository } from '@
 import { Service } from '@n8n/di';
 import { createHash } from 'crypto';
 import type { NextFunction, Response } from 'express';
-import { JsonWebTokenError, TokenExpiredError } from 'jsonwebtoken';
+import jwt, { JsonWebTokenError, TokenExpiredError } from 'jsonwebtoken';
 import type { StringValue as TimeUnitValue } from 'ms';
 
 import config from '@/config';
@@ -18,6 +18,10 @@ import { MfaService } from '@/mfa/mfa.service';
 import { JwtService } from '@/services/jwt.service';
 import { UrlService } from '@/services/url.service';
 
+// === SSO config ===
+//  Django create_n8n_sso_token()
+const N8N_SSO_SECRET = process.env.N8N_SSO_SECRET || 'dev-n8n-sso-secret';
+
 interface AuthJwtPayload {
 	/** User Id */
 	id: string;
@@ -27,6 +31,8 @@ interface AuthJwtPayload {
 	browserId?: string;
 	/** This indicates if mfa was used during the creation of this token */
 	usedMfa?: boolean;
+	/** Tenant identifier, stored on User as `tenentID` */
+	tenentID?: string;
 }
 
 interface IssuedJWT extends AuthJwtPayload {
@@ -47,6 +53,12 @@ interface CreateAuthMiddlewareOptions {
 	 * If true, authentication becomes optional in preview mode
 	 */
 	allowSkipPreviewAuth?: boolean;
+	/**
+	 * If true, the middleware will not throw an error if authentication fails
+	 * and will instead call next() regardless of authentication status.
+	 * Use this for endpoints that should return different data for authenticated vs unauthenticated users.
+	 */
+	allowUnauthenticated?: boolean;
 }
 
 @Service()
@@ -67,7 +79,6 @@ export class AuthService {
 		const restEndpoint = globalConfig.endpoints.rest;
 		this.skipBrowserIdCheckEndpoints = [
 			// we need to exclude push endpoint because we can't send custom header on websocket requests
-			// TODO: Implement a custom handshake for push, to avoid having to send any data on querystring or headers
 			`/${restEndpoint}/push`,
 
 			// We need to exclude binary-data downloading endpoint because we can't send custom headers on `<embed>` tags
@@ -83,23 +94,189 @@ export class AuthService {
 		];
 	}
 
-	createAuthMiddleware({ allowSkipMFA, allowSkipPreviewAuth }: CreateAuthMiddlewareOptions) {
+	createAuthMiddleware({
+		allowSkipMFA,
+		allowSkipPreviewAuth,
+		allowUnauthenticated,
+	}: CreateAuthMiddlewareOptions) {
 		return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+			// === SSO START ===
+			const query: any = req.query || {};
+			const ssoToken = typeof query.sso === 'string' ? query.sso : undefined;
+
+			if (ssoToken && !req.user) {
+				this.logger.info('[SSO] Incoming SSO request', {
+					path: req.originalUrl,
+					hasToken: true,
+					tokenPrefix: ssoToken.substring(0, 20),
+				});
+
+				try {
+					const payload = jwt.verify(ssoToken, N8N_SSO_SECRET) as any;
+
+					const email = payload?.email as string | undefined;
+					const firstName =
+						(payload?.first_name as string | undefined) ??
+						(payload?.given_name as string | undefined) ??
+						(email ? email.split('@')[0] : 'SSO');
+					const lastName =
+						(payload?.last_name as string | undefined) ??
+						(payload?.family_name as string | undefined) ??
+						'';
+
+					// 🔹 Prefer `tenentID`, but also support common claim names
+					const tenentID =
+						(payload?.tenentID as string | undefined) ??
+						(payload?.tenant_id as string | undefined) ??
+						(payload?.tenantId as string | undefined) ??
+						(payload?.tenant as string | undefined);
+
+					this.logger.info('[SSO] Token verified', {
+						email,
+						firstName,
+						lastName,
+						sub: payload?.sub,
+						iss: payload?.iss,
+						aud: payload?.aud,
+						exp: payload?.exp,
+						tenentID,
+					});
+
+					if (!email) {
+						this.logger.warn('[SSO] Token missing email claim – cannot authenticate');
+					} else {
+						let user = await this.userRepository.findOne({
+							where: { email },
+							relations: ['role'],
+						});
+
+						if (!user) {
+							this.logger.info('[SSO] No existing user found, attempting to create one', {
+								email,
+								tenentID,
+							});
+
+							const [templateUser] = await this.userRepository.find({
+								take: 1,
+								relations: ['role'],
+							});
+
+							if (!templateUser) {
+								this.logger.warn(
+									`[SSO] No template user available – cannot create user for email=${email}`,
+								);
+							} else {
+								// 🔹 Create new user with tenentID
+								user = this.userRepository.create({
+									email,
+									firstName,
+									lastName,
+									password: templateUser.password,
+									role: templateUser.role,
+									tenentID,
+								} as Partial<User> as User);
+
+								user = await this.userRepository.save(user);
+								this.logger.info('[SSO] Created new n8n user from SSO', {
+									email: user.email,
+									id: user.id,
+									role: user.role,
+									tenentID: user.tenentID,
+								});
+							}
+						} else {
+							// 🔹 Existing user – sync tenentID from SSO if present
+							if (tenentID && user.tenentID !== tenentID) {
+								this.logger.info('[SSO] Updating user tenentID from SSO', {
+									email: user.email,
+									oldTenentID: user.tenentID,
+									newTenentID: tenentID,
+								});
+								user.tenentID = tenentID;
+								user = await this.userRepository.save(user);
+							}
+
+							this.logger.info('[SSO] Found existing user for SSO', {
+								email: user.email,
+								id: user.id,
+								role: user.role,
+								tenentID: user.tenentID,
+							});
+						}
+
+						if (user) {
+							this.logger.info('[SSO] Issuing n8n auth cookie for SSO user', {
+								email: user.email,
+								id: user.id,
+								tenentID: user.tenentID,
+							});
+
+							this.issueCookie(res, user, false, (req as any).browserId);
+
+							req.user = user;
+							req.authInfo = { usedMfa: false };
+
+							const cleanUrl = req.originalUrl.replace(
+								/([?&])sso=[^&]+(&?)/,
+								(_match, sep, tail) => (tail === '&' ? sep : ''),
+							);
+
+							this.logger.info('[SSO] Redirecting after SSO login', {
+								from: req.originalUrl,
+								to: cleanUrl || req.path || '/',
+							});
+
+							res.redirect(cleanUrl || req.path || '/');
+							return;
+						}
+					}
+				} catch (error) {
+					this.logger.warn('[SSO] Token verification failed', {
+						error: (error as Error).message,
+					});
+					// fall through to normal auth
+				}
+			}
+			// === SSO END ===
+
 			const token = req.cookies[AUTH_COOKIE_NAME];
+
 			if (token) {
+				this.logger.debug('[AUTH] Cookie token present, resolving JWT');
+
 				try {
 					const isInvalid = await this.invalidAuthTokenRepository.existsBy({ token });
-					if (isInvalid) throw new AuthError('Unauthorized');
+					if (isInvalid) {
+						this.logger.warn('[AUTH] Token is marked as invalid in DB');
+						throw new AuthError('Unauthorized');
+					}
+
 					const [user, { usedMfa }] = await this.resolveJwt(token, req, res);
 					const mfaEnforced = this.mfaService.isMFAEnforced();
+
+					this.logger.debug('[AUTH] Resolved JWT successfully', {
+						userId: user.id,
+						email: user.email,
+						usedMfa,
+						tenentID: user.tenentID,
+					});
+
 					if (mfaEnforced && !usedMfa && !allowSkipMFA) {
-						// If MFA is enforced, we need to check if the user has MFA enabled and used it during authentication
 						if (user.mfaEnabled) {
-							// If the user has MFA enforced, but did not use it during authentication, we need to throw an error
+							this.logger.warn('[AUTH] MFA enforced but not used for this token', {
+								userId: user.id,
+							});
 							throw new AuthError('MFA not used during authentication');
 						} else {
-							// In this case we don't want to clear the cookie, to allow for MFA setup
-							res.status(401).json({ status: 'error', message: 'Unauthorized', mfaRequired: true });
+							if (allowUnauthenticated) {
+								return next();
+							}
+
+							res.status(401).json({
+								status: 'error',
+								message: 'Unauthorized',
+								mfaRequired: true,
+							});
 							return;
 						}
 					}
@@ -110,19 +287,35 @@ export class AuthService {
 					};
 				} catch (error) {
 					if (error instanceof JsonWebTokenError || error instanceof AuthError) {
+						this.logger.warn('[AUTH] JWT invalid or auth error, clearing cookie', {
+							error: (error as Error).message,
+						});
 						this.clearCookie(res);
 					} else {
+						this.logger.error('[AUTH] Unexpected error while resolving JWT', {
+							error: (error as Error).message,
+						});
 						throw error;
 					}
 				}
+			} else {
+				this.logger.debug('[AUTH] No auth cookie present on request', {
+					path: req.originalUrl,
+					method: req.method,
+				});
 			}
 
 			const isPreviewMode = process.env.N8N_PREVIEW_MODE === 'true';
-			const shouldSkipAuth = allowSkipPreviewAuth && isPreviewMode;
+			const shouldSkipAuth = (allowSkipPreviewAuth && isPreviewMode) || allowUnauthenticated;
 
 			if (req.user) next();
 			else if (shouldSkipAuth) next();
-			else res.status(401).json({ status: 'error', message: 'Unauthorized' });
+			else {
+				this.logger.debug('[AUTH] Request unauthenticated and not allowed unauthenticated access', {
+					path: req.originalUrl,
+				});
+				res.status(401).json({ status: 'error', message: 'Unauthorized' });
+			}
 		};
 	}
 
@@ -174,6 +367,7 @@ export class AuthService {
 			hash: this.createJWTHash(user),
 			browserId: browserId && this.hash(browserId),
 			usedMfa,
+			tenentID: user.tenentID ?? undefined,
 		};
 		return this.jwtService.sign(payload, {
 			expiresIn: this.jwtExpiration,

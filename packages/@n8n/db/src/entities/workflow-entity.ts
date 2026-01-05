@@ -100,6 +100,9 @@ export class WorkflowEntity extends WithTimestampsAndStringId implements IWorkfl
 	@Column({ length: 36 })
 	versionId: string;
 
+	@Column({ type: 'varchar', length: 255, nullable: true })
+	tenentID?: string;
+
 	@Column({ default: 0 })
 	triggerCount: number;
 

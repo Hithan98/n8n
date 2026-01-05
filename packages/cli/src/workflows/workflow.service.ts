@@ -72,11 +72,22 @@ export class WorkflowService {
 		includeFolders?: boolean,
 		onlySharedWithMe?: boolean,
 	) {
+		const tenentID = (user as any).tenentID ?? undefined;
 		let count;
 		let workflows;
 		let workflowsAndFolders: WorkflowFolderUnionFull[] = [];
 		let sharedWorkflowIds: string[] = [];
 		let isPersonalProject = false;
+
+		if (tenentID) {
+			options = {
+				...(options ?? {}),
+				filter: {
+					...(options?.filter ?? {}),
+					tenentID: tenentID,
+				},
+			};
+		}
 
 		if (options?.filter?.projectId) {
 			const projects = await this.projectService.getProjectRelationsForUser(user);

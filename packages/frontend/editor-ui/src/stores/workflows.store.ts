@@ -122,6 +122,31 @@ export const useWorkflowsStore = defineStore(STORES.WORKFLOWS, () => {
 	const usersStore = useUsersStore();
 	const nodeTypesStore = useNodeTypesStore();
 
+	function getCookieValue(name: string): string | null {
+		const cookieStr = typeof document !== 'undefined' ? document.cookie : '';
+		const match = cookieStr.match(
+			new RegExp(`(?:^|; )${name.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}=([^;]*)`),
+		);
+		return match ? decodeURIComponent(match[1]) : null;
+	}
+
+	function getTenantId(): string {
+		const fromUser =
+			(usersStore.currentUser as unknown as { tenant?: { id?: string } } | null)?.tenant?.id ?? '';
+
+		const fromCookie = getCookieValue('n8n_tenant_id') ?? '';
+		const fromLocal =
+			typeof localStorage !== 'undefined' ? (localStorage.getItem('n8n_tenant_id') ?? '') : '';
+
+		telemetry.track('[getTenantId]', {
+			fromUser: fromUser || undefined,
+			fromCookie: fromCookie || undefined,
+			fromLocal: fromLocal || undefined,
+		});
+
+		return fromUser || fromCookie || fromLocal;
+	}
+
 	const workflow = ref<IWorkflowDb>(createEmptyWorkflow());
 	const workflowObject = ref<Workflow>(
 		// eslint-disable-next-line @typescript-eslint/no-use-before-define
@@ -589,7 +614,14 @@ export const useWorkflowsStore = defineStore(STORES.WORKFLOWS, () => {
 		includeFolders = false,
 		onlySharedWithMe = false,
 	): Promise<WorkflowListResource[]> {
-		const filter = { ...filters, projectId };
+		const tenantId = getTenantId();
+
+		const filter = {
+			...filters,
+			projectId,
+			...(tenantId ? { tenentID: tenantId } : {}),
+		};
+		// const filter = { ...filters, projectId };
 		const options = {
 			skip: (page - 1) * pageSize,
 			take: pageSize,
@@ -633,11 +665,14 @@ export const useWorkflowsStore = defineStore(STORES.WORKFLOWS, () => {
 		tags?: string[];
 		select?: string[];
 	}): Promise<IWorkflowDb[]> {
+		const tenantId = getTenantId();
+
 		const filter = {
 			projectId,
 			name,
 			nodeTypes,
 			tags,
+			...(tenantId ? { tenentID: tenantId } : {}),
 		};
 
 		const { data: workflows } = await workflowsApi.getWorkflows(
@@ -1473,18 +1508,23 @@ export const useWorkflowsStore = defineStore(STORES.WORKFLOWS, () => {
 	async function createNewWorkflow(sendData: WorkflowDataCreate): Promise<IWorkflowDb> {
 		// make sure that the new ones are not active
 		sendData.active = false;
-
 		const projectStore = useProjectsStore();
 
-		if (!sendData.projectId && projectStore.currentProjectId) {
-			(sendData as unknown as IDataObject).projectId = projectStore.currentProjectId;
-		}
+		const tenantId = getTenantId();
+
+		const payload: IDataObject = {
+			...(sendData as unknown as IDataObject),
+			...(projectStore.currentProjectId && !sendData.projectId
+				? { projectId: projectStore.currentProjectId }
+				: {}),
+			...(tenantId ? { tenentID: tenantId } : {}),
+		};
 
 		const newWorkflow = await makeRestApiRequest<IWorkflowDb>(
 			rootStore.restApiContext,
 			'POST',
 			'/workflows',
-			sendData as unknown as IDataObject,
+			payload,
 		);
 
 		const isAIWorkflow = workflowHelpers.containsNodeFromPackage(
@@ -1510,12 +1550,30 @@ export const useWorkflowsStore = defineStore(STORES.WORKFLOWS, () => {
 			data.settings = undefined;
 		}
 
+		const tenantId = getTenantId();
+
+		const payload: IDataObject = {
+			...(data as unknown as IDataObject),
+			...(tenantId ? { tenentID: tenantId } : {}),
+		};
+
 		const updatedWorkflow = await makeRestApiRequest<IWorkflowDb>(
 			rootStore.restApiContext,
 			'PATCH',
 			`/workflows/${id}${forceSave ? '?forceSave=true' : ''}`,
-			data as unknown as IDataObject,
+			payload,
 		);
+
+		// const updatedWorkflow = await makeRestApiRequest<IWorkflowDb>(
+		// 	rootStore.restApiContext,
+		// 	'PATCH',
+		// 	`/workflows/${id}${forceSave ? '?forceSave=true' : ''}`,
+		// 	data as unknown as IDataObject,
+		// );
+
+		// if (!sendData.tenentID) {
+		// 	(sendData as unknown as IDataObject).tenentID = 'dummy-tenant-001';
+		// }
 
 		if (
 			workflowHelpers.containsNodeFromPackage(updatedWorkflow, AI_NODES_PACKAGE_NAME) &&

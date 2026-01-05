@@ -76,7 +76,6 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 		const activeWorkflows = await this.find({
 			select: ['id'],
 			where: { active: true },
-			// 'take' and 'order' are only needed when maxResults is provided:
 			...(maxResults ? { take: maxResults, order: { createdAt: 'ASC' } } : {}),
 		});
 		return activeWorkflows.map((workflow) => workflow.id);
@@ -131,7 +130,6 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 	}
 
 	async getWorkflowsWithEvaluationCount() {
-		// Count workflows having test runs
 		const totalWorkflowCount = await this.createQueryBuilder('workflow')
 			.innerJoin('workflow.testRuns', 'testrun')
 			.distinct(true)
@@ -237,7 +235,6 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 		const resourceColumnEscaped = baseQuery.escape('resource');
 		const sortByColumnEscaped = baseQuery.escape(sortByColumn);
 
-		// Guarantee folders show up first
 		query.orderBy(`${resultTableEscaped}.${resourceColumnEscaped}`, 'ASC');
 
 		if (sortByColumn === 'name') {
@@ -417,10 +414,6 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 
 	private createBaseQuery(workflowIds: string[]): SelectQueryBuilder<WorkflowEntity> {
 		return this.createQueryBuilder('workflow').where('workflow.id IN (:...workflowIds)', {
-			/*
-			 * If workflowIds is empty, add a dummy value to prevent an error
-			 * when using the IN operator with an empty array.
-			 */
 			workflowIds: !workflowIds.length ? [''] : workflowIds,
 		});
 	}
@@ -434,6 +427,7 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 		this.applyIsArchivedFilter(qb, filter);
 		this.applyTagsFilter(qb, filter);
 		this.applyProjectFilter(qb, filter);
+		this.applyTenentIdFilter(qb, filter);
 		this.applyParentFolderFilter(qb, filter);
 		this.applyNodeTypesFilter(qb, filter);
 		this.applyAvailableInMCPFilter(qb, filter);
@@ -456,9 +450,18 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 				});
 			} else if (dbType === 'sqlite') {
 				qb.andWhere("JSON_EXTRACT(workflow.settings, '$.availableInMCP') = :availableInMCP", {
-					availableInMCP: filter.availableInMCP ? 1 : 0, // SQLite stores booleans as 0/1
+					availableInMCP: filter.availableInMCP ? 1 : 0,
 				});
 			}
+		}
+	}
+
+	private applyTenentIdFilter(
+		qb: SelectQueryBuilder<WorkflowEntity>,
+		filter?: ListQuery.Options['filter'],
+	): void {
+		if (typeof filter?.tenentID === 'string' && filter.tenentID !== '') {
+			qb.andWhere('workflow.tenentID = :tenentID', { tenentID: filter.tenentID });
 		}
 	}
 
@@ -561,12 +564,10 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 	}
 
 	private applyOwnedByRelation(qb: SelectQueryBuilder<WorkflowEntity>): void {
-		// Check if 'shared' join already exists from project filter
 		if (!qb.expressionMap.aliases.find((alias) => alias.name === 'shared')) {
 			qb.leftJoin('workflow.shared', 'shared');
 		}
 
-		// Add the necessary selects
 		qb.addSelect([
 			'shared.role',
 			'shared.createdAt',
@@ -590,8 +591,6 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 		select?: Record<string, boolean>,
 	): void {
 		if (!select) {
-			// Instead of selecting id first and then adding more fields,
-			// select all fields at once
 			qb.select([
 				'workflow.id',
 				'workflow.name',
@@ -601,22 +600,19 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 				'workflow.updatedAt',
 				'workflow.versionId',
 				'workflow.settings',
+				'workflow.tenentID',
 			]);
 			return;
 		}
 
-		// For custom select, still start with ID but don't add it again
 		const fieldsToSelect = ['workflow.id'];
 
-		// Handle special fields separately
 		const regularFields = Object.entries(select).filter(
 			([field]) => !['ownedBy', 'tags', 'parentFolder'].includes(field),
 		);
 
-		// Add regular fields
 		regularFields.forEach(([field, include]) => {
 			if (include && field !== 'id') {
-				// Skip id since we already added it
 				fieldsToSelect.push(`workflow.${field}`);
 			}
 		});

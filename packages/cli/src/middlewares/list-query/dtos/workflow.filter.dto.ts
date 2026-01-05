@@ -40,6 +40,11 @@ export class WorkflowFilter extends BaseFilter {
 	@Expose()
 	availableInMCP?: boolean;
 
+	@IsString()
+	@IsOptional()
+	@Expose()
+	tenentID?: string;
+
 	@IsArray()
 	@IsString({ each: true })
 	@IsOptional()

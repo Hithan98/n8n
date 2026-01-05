@@ -1,3 +1,17 @@
 :root {
 	--navbar--height: 64px;
 }
+:root {
+	--color-primary: #155eef; /* deep brand blue */
+	--color-accent: #8a5cff; /* accent */
+}
+.n8n-header,
+.n8n-sidebar {
+	background: linear-gradient(135deg, #155eef, #8a5cff);
+}
+
+._button_zpi3n_123 {
+	background: linear-gradient(to left, #743ad5, #d53a9d) !important;
+	color: #fff; /* optional for contrast */
+	border: none;
+}
